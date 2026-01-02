@@ -1,0 +1,175 @@
+# docker-compose.yml
+services:
+  # Model Server (Ollama)
+  model:
+    build:
+      context: ./tinyllama
+      dockerfile: Dockerfile
+      args:
+        MODEL_NAME: ${MODEL_NAME:-tinyllama}
+        OLLAMA_VERSION: ${OLLAMA_VERSION:-0.3.13}
+    image: ${DOCKERHUB_USERNAME:-local}/${IMAGE_REPO_NAME:-pocketllm-model}:${MODEL_TAG:-dev}
+    container_name: pocketllm-model
+    ports:
+      - "${HOST_PORT:-11434}:11434"
+    environment:
+      - OLLAMA_KEEP_ALIVE=5m
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 16g
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    container_name: pocketllm-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # PostgreSQL Database (Optional - only used if DATABASE_URL is set in model-management)
+  postgres:
+    image: postgres:15-alpine
+    container_name: pocketllm-postgres
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pass}
+      POSTGRES_DB: ${POSTGRES_DB:-pocketllm}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # Check PostgreSQL is ready and the target database exists
+      # Uses postgres database (always exists) for connection, then verifies target DB
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-user} -d postgres && psql -U ${POSTGRES_USER:-user} -d postgres -tc \"SELECT 1 FROM pg_database WHERE datname='${POSTGRES_DB:-pocketllm}'\" | grep -q 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  # MongoDB Database
+  mongo:
+    image: mongo:6-jammy
+    container_name: pocketllm-mongo
+    ports:
+      - "27017:27017"
+    environment:
+      MONGO_INITDB_DATABASE: ${MONGODB_DB:-pocketllm}
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  # Model Management Service
+  model-management:
+    build:
+      context: ./model-management-service
+      dockerfile: Dockerfile
+    container_name: pocketllm-model-management
+    ports:
+      - "8000:8000"
+    environment:
+      - REDIS_URL=redis://redis:6379
+      # Set empty to use placeholder mode, or provide valid connection string
+      # To enable database: postgresql+asyncpg://user:pass@postgres:5432/pocketllm
+      - DATABASE_URL=${DATABASE_URL:-}
+      - MODEL_SERVER_URL=http://model:11434
+      - MODEL_NAME=${MODEL_NAME:-tinyllama}
+      - JWT_SECRET=${JWT_SECRET:-your-secret-key-change-in-production}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - DEBUG=${DEBUG:-false}
+    # Soft dependencies - service can start in degraded mode if dependencies aren't ready
+    depends_on:
+      - redis
+      - model
+      # Note: postgres dependency removed since DATABASE_URL is empty by default
+      # Add back if you enable PostgreSQL: depends_on: - postgres
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s  # Give service time to start even if dependencies aren't ready
+    restart: unless-stopped
+
+  # Backend API w Mongo
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: pocketllm-backend
+    ports:
+      - "9000:9000"
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - MONGODB_URI=mongodb://mongo:27017
+      - MONGODB_DB=${MONGODB_DB:-pocketllm}
+      - MODEL_MANAGEMENT_URL=http://model-management:8000/api/v1
+      - JWT_SECRET=${JWT_SECRET:-your-secret-key-change-in-production}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - DEBUG=${DEBUG:-false}
+      - ALLOWED_ORIGINS=http://localhost:5173,http://localhost:80,http://frontend:80
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      model-management:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  # Frontend (React + Vite)
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: http://localhost:9000/api
+        VITE_MOCK_AUTH: "false"
+        VITE_MOCK_CHAT: "false"
+    container_name: pocketllm-frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      - backend
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:80/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  redis_data:
+  postgres_data:
+  mongo_data:
